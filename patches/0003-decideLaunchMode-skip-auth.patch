@@ -40,7 +40,7 @@ index 2b88233..5a6a49d 100644
 -    if (state == AccountState::Working) {
 -        // refresh is in progress, we need to wait for it to finish to proceed.
 -        ProgressDialog progDialog(m_parentWidget);
--        progDialog.setSkipButton(true, tr("Abort"));
+-        progDialog.showSkipButton();
 -
 -        // TODO: this relies on tasks' synchronous signal dispatching nature
 -        // TODO: meaning currentTask can't complete and become null while this code is running
