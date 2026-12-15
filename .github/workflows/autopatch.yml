@@ -63,7 +63,7 @@ jobs:
           fi
 
   # ─────────────────────────────────────────────
-  # 2. Build patched binaries (macOS + Windows)
+  # 2. Build patched binaries (macOS + Windows + Linux)
   # ─────────────────────────────────────────────
   build:
     needs: check
@@ -73,22 +73,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             artifact-name: macOS
-            cmake-preset: macos_universal
-            macosx-deployment-target: "12.0"
-            qt-version: "6.9.3"
+            macosx-deployment-target: "13.0"
+            qt-version: "6.11.2"
 
           - os: windows-2022
             artifact-name: Windows-MSVC
-            cmake-preset: windows_msvc
             vcvars-arch: amd64
-            qt-version: "6.10.2"
+            qt-version: "6.11.2"
 
           - os: ubuntu-24.04
             artifact-name: Linux
-            cmake-preset: linux
-            qt-version: "6.10.2"
+            qt-version: "6.11.2"
 
     runs-on: ${{ matrix.os }}
 
@@ -97,6 +94,8 @@ jobs:
       BUILD_DIR: build
       INSTALL_DIR: install
       BUILD_TYPE: Release
+      CMAKE_PRESET: default
+      CMAKE_OSX_ARCHITECTURES: "x86_64;arm64"
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
 
     defaults:
@@ -105,7 +104,7 @@ jobs:
 
     steps:
       - name: Checkout patcher repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: patcher
 
@@ -134,8 +133,7 @@ jobs:
           sudo apt-get -y install \
             dpkg-dev \
             ninja-build extra-cmake-modules pkg-config scdoc \
-            cmark gamemode-dev libarchive-dev libcmark-dev libqrencode-dev zlib1g-dev \
-            libxcb-cursor-dev libtomlplusplus-dev
+            gamemode-dev libxcb-cursor-dev
 
       - name: Setup AppImage tooling (Linux)
         if: runner.os == 'Linux'
@@ -172,49 +170,22 @@ jobs:
             --repo AppImageCommunity/AppImageUpdate \
             --pattern "AppImageUpdate-$APPIMAGE_ARCH.AppImage" \
             --output ~/bin/AppImageUpdate.AppImage
-          
+
           chmod +x ~/bin/*
           echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Install Qt (Linux)
-        if: runner.os == 'Linux'
-        uses: jurplel/install-qt-action@v4
-        with:
-          aqtversion: "==3.1.*"
-          version: ${{ matrix.qt-version }}
-          modules: qtimageformats qtnetworkauth
-          cache: false
 
       # ── macOS deps ──────────────────────────────
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
           brew update
-          brew install ninja extra-cmake-modules temurin@17 mono
+          brew install ninja extra-cmake-modules temurin@17
           echo "JAVA_HOME=$(/usr/libexec/java_home -v 17)" >> "$GITHUB_ENV"
 
       - name: Setup vcpkg (macOS)
         if: runner.os == 'macOS'
         run: |
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
-          echo "VCPKG_BINARY_SOURCES=clear;x-gha,readwrite" >> "$GITHUB_ENV"
-
-      - name: Export GitHub Actions cache variables (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-      - name: Install Qt (macOS)
-        if: runner.os == 'macOS'
-        uses: jurplel/install-qt-action@v4
-        with:
-          aqtversion: "==3.1.*"
-          version: ${{ matrix.qt-version }}
-          modules: qtimageformats qtnetworkauth
-          cache: false
 
       # ── Windows deps ─────────────────────────────
       - name: Enter VS Developer shell (Windows)
@@ -222,48 +193,83 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.vcvars-arch }}
-          vsversion: "2022"
 
       - name: Setup Java (Windows)
         if: runner.os == 'Windows'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: zulu
           java-version: "17"
 
       - name: Setup vcpkg (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -Append $env:GITHUB_ENV
-          "VCPKG_BINARY_SOURCES=clear;x-gha,readwrite" | Out-File -Append $env:GITHUB_ENV
+          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
 
-      - name: Export GitHub Actions cache variables (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/github-script@v7
+      # ── Shared deps (vcpkg triplet & Qt) ─────────
+      - name: Determine vcpkg triplet
+        run: |
+          declare vcpkg_arch vcpkg_platform
+
+          case "$RUNNER_ARCH" in
+            "X64")
+              vcpkg_arch=x64
+              ;;
+            "ARM64")
+              vcpkg_arch=arm64
+              ;;
+            *)
+              echo "# 🚨 The architecture \"$RUNNER_ARCH\" is not supported by vcpkg in CI!" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+
+          case "$RUNNER_OS" in
+            "Linux")
+              vcpkg_platform=linux
+              ;;
+            "macOS")
+              vcpkg_arch=universal
+              vcpkg_platform=osx
+              ;;
+            "Windows")
+              vcpkg_platform=windows
+              ;;
+            *)
+              echo "# 🚨 The platform \"$RUNNER_OS\" is not supported by vcpkg in CI!" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+
+          echo "VCPKG_TRIPLET=$vcpkg_arch-$vcpkg_platform" >> "$GITHUB_ENV"
+
+      # old python versions detect 7z files as zip, breaking aqtinstall. see https://github.com/miurahr/aqtinstall/issues/1042
+      - name: Update Python
+        uses: actions/setup-python@v7
         with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+          python-version: '3.15'
 
-      - name: Install Qt (Windows)
-        if: runner.os == 'Windows'
+      - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
-          aqtversion: "==3.1.*"
           version: ${{ matrix.qt-version }}
-          arch: win64_msvc2022_64
+          setup-python: false
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@16db45a70b5905ad596941b223469bc86a56901e
           modules: qtimageformats qtnetworkauth
           cache: false
+
+      - name: Set Qt6_DIR
+        run: |
+          echo "Qt6_DIR=$QT_ROOT_DIR" >> "$GITHUB_ENV"
 
       # ── Build ────────────────────────────────────
       - name: Configure
         working-directory: prism-src
-        run: cmake --preset "${{ matrix.cmake-preset }}"
+        run: cmake --preset "$CMAKE_PRESET" -D VCPKG_HOST_TRIPLET="$VCPKG_TRIPLET" -D VCPKG_TARGET_TRIPLET="$VCPKG_TRIPLET"
 
       - name: Build
         working-directory: prism-src
-        run: cmake --build --preset "${{ matrix.cmake-preset }}" --config "$BUILD_TYPE"
+        run: cmake --build --preset "$CMAKE_PRESET" --config "$BUILD_TYPE"
 
       # ── Package: macOS ───────────────────────────
       - name: Package (macOS)
@@ -339,11 +345,13 @@ jobs:
           # AppImage packaging
           cmake --install "$BUILD_DIR" --config "$BUILD_TYPE" --prefix install-appdir
 
+          UBUNTU_LIB_PATH="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/"
           sharun lib4bin \
             --hard-links \
             --with-hooks \
             --dst-dir install-appdir \
-            install-appdir/bin/* "$QT_PLUGIN_PATH"/*/*.so
+            install-appdir/bin/* "$QT_PLUGIN_PATH"/*/*.so \
+            "$UBUNTU_LIB_PATH/libssl.so.3"
 
           cp ~/bin/AppImageUpdate.AppImage install-appdir/bin/
           find install-appdir -name '*gamemode*' -exec rm {} +
@@ -368,7 +376,8 @@ jobs:
             --with-hooks \
             --hard-links \
             --dst-dir install-portable \
-            install-portable/bin/* "$QT_PLUGIN_PATH"/*/*.so
+            install-portable/bin/* "$QT_PLUGIN_PATH"/*/*.so \
+            "$UBUNTU_LIB_PATH/libssl.so.3"
 
           find install-portable -name '*gamemode*' -exec rm {} +
 
@@ -385,7 +394,7 @@ jobs:
       # ── Upload artifacts ─────────────────────────
       - name: Upload macOS artifacts
         if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-${{ env.TAG }}
           path: |
@@ -394,14 +403,14 @@ jobs:
 
       - name: Upload Windows artifacts
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-${{ env.TAG }}
           path: PrismLauncher-Windows-MSVC-${{ env.TAG }}.zip
 
       - name: Upload Linux artifacts
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-${{ env.TAG }}
           path: |
@@ -422,10 +431,10 @@ jobs:
 
     steps:
       - name: Checkout patcher repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -434,7 +443,7 @@ jobs:
         run: cat patches/*.patch > "offline-patches-${TAG}.patch"
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: "PrismLauncher ${{ env.TAG }} (Offline Patched)"
